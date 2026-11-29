@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -669,12 +670,26 @@ void BufferCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
-	if (m_total_used_memory < m_trigger_gc_memory) {
+	// Idle collection: buffers no draw or dispatch touched for KYTY_BUFFER_IDLE_FRAMES frames
+	// (default 60; 0 = only under memory pressure) are collected whatever the cache holds. Every
+	// registered buffer keeps its pages write-tracked, so stale buffers over memory the game
+	// rewrites each frame make every guest write fault and every BDA sync upload and re-protect
+	// data nothing reads. Only buffers without GPU-written data are taken here (the same path as
+	// the non-aggressive collection below), so nothing is downloaded or waited for.
+	// Ported from r2arunku 741ad572 (Cozmaaa/KytyPS5, branch cozma-ufc5): in UFC 5 fights the
+	// cache held ~2,700 buffers instead of ~700 and draws cost ~9 instead of ~6.3 us (+19 % fps).
+	static const uint64_t idle_frames = [] {
+		const char* value = std::getenv("KYTY_BUFFER_IDLE_FRAMES");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {60};
+	}();
+	const bool over_trigger = m_total_used_memory >= m_trigger_gc_memory;
+	if (!over_trigger && (idle_frames == 0 || tick <= idle_frames)) {
 		return;
 	}
 
-	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+	const bool     aggressive = over_trigger && m_total_used_memory >= m_critical_gc_memory;
+	const uint64_t age =
+	    over_trigger ? std::min<uint64_t>(aggressive ? 80 : 160, tick) : idle_frames;
 	const size_t   limit      = aggressive ? 64 : 32;
 
 	std::vector<BufferId> dirty_buffers;
