@@ -139,6 +139,31 @@ static void Execute(const std::filesystem::path& game_patch) {
 	std::quick_exit(0);
 }
 
+// Sets an environment switch unless the user already set it, so every default below can be
+// overridden from the environment or a launch script.
+static void SetDefaultSwitch(const char* name, const char* value) {
+	if (std::getenv(name) != nullptr) {
+		return;
+	}
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 0);
+#endif
+	Log::WriteToConsoleAndLog(fmt::format("Title profile: {}={}\n", name, value));
+}
+
+// Per-title defaults for switches whose benefit was measured only in that title.
+static void ApplyTitleDefaults(const std::string& title_id) {
+	// EA SPORTS UFC 5 (PPSA03540 Americas, PPSA03541 Europe). Not UFC 6 (PPSA23566), the title
+	// the peepoxx fork's profile targets.
+	if (title_id == "PPSA03540" || title_id == "PPSA03541") {
+		// Late flips at the next half vblank instead of a whole period later (Cozma 84f029fe:
+		// a third of UFC 5's presents came 33.3 ms apart; game speed stayed correct).
+		SetDefaultSwitch("KYTY_FLIP_LATCH_STEPS", "2");
+	}
+}
+
 void Run(const RunOptions& options) {
 	if (options.app0_dir.empty()) {
 		EXIT("app0 directory is required\n");
@@ -165,6 +190,7 @@ void Run(const RunOptions& options) {
 	if (!title_id.empty()) {
 		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
 	}
+	ApplyTitleDefaults(title_id);
 
 	int ok = atexit(KytyClose);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
