@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -216,7 +217,7 @@ public:
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
-	bool Flip();
+	bool Flip(bool between_vblanks = false);
 	void Wait(VideoOutConfig& cfg, int index);
 
 private:
@@ -486,10 +487,29 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
 
 // A flip is due once flip_rate + 1 vblanks have passed since the last flip, so a late frame flips
 // at the next vblank.
-static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
+static bool IsFlipDueLocked(const VideoOutConfig& cfg, bool between_vblanks) {
 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
+	if (between_vblanks) {
+		// Only a port that flips at every vblank takes a late flip between two vblanks, and only
+		// once per vblank period (KYTY_FLIP_LATCH_STEPS).
+		return interval <= 1 && cfg.flip_vblank != cfg.vblank_status.count;
+	}
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
+}
+
+// KYTY_FLIP_LATCH_STEPS=N (1-8; 1 = off, the default unless a title profile sets it): each vblank
+// period is split into N steps, and a flip that missed its vblank is presented at the next step
+// instead of a whole period later, at most one flip a period. The guest still sees vblanks at the
+// configured rate and never more flips than vblanks. Read at every vblank, so a title profile set
+// after the present thread started still applies.
+// Ported from Cozma 84f029fe (Cozmaaa/KytyPS5, branch cozma-ufc5): in UFC 5 fights a third of the
+// presents came 33.3 ms after the previous one (frames that missed a vblank by a few ms); with 2
+// steps the fights ran visibly faster at the right game speed.
+static uint32_t FlipLatchSteps() {
+	const char* value  = std::getenv("KYTY_FLIP_LATCH_STEPS");
+	const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 1ul;
+	return static_cast<uint32_t>(std::clamp<unsigned long>(parsed, 1, 8));
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -807,6 +827,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
 	std::chrono::nanoseconds total_wait {};
+	uint32_t                 latch_steps = 1;
+	uint32_t                 step        = 0;     // of the current vblank period
+	bool                     flipped     = false; // in the current vblank period
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
 		if (total_wait.count() > 0) {
@@ -818,8 +841,25 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const auto frame_begin = Clock::now();
 		total_wait -= frame_begin - sleep_begin;
 
+		if (step != 0) {
+			// Between vblanks: only a flip that missed this period's vblank.
+			if (!flipped) {
+				flipped = m_flip_queue.Flip(true);
+			}
+			step = (step + 1) % latch_steps;
+			total_wait += period / latch_steps - (Clock::now() - frame_begin);
+			continue;
+		}
+		if (const auto steps = FlipLatchSteps(); steps != latch_steps) {
+			latch_steps = steps;
+			LOGF("VideoOut: a late flip is presented at the next of %u steps of a vblank period\n",
+			     latch_steps);
+		}
+		step = latch_steps > 1 ? 1 : 0;
+
 		VblankBegin();
-		bool presented = m_flip_queue.Flip();
+		flipped        = m_flip_queue.Flip();
+		bool presented = flipped;
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -840,7 +880,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		}
 		VblankEnd();
 
-		total_wait += period - (Clock::now() - frame_begin);
+		total_wait += period / latch_steps - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
 		}
@@ -1083,7 +1123,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	}
 }
 
-bool FlipQueue::Flip() {
+bool FlipQueue::Flip(bool between_vblanks) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
@@ -1127,7 +1167,7 @@ bool FlipQueue::Flip() {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+			due &= IsFlipDueLocked(*r.cfg, between_vblanks);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
