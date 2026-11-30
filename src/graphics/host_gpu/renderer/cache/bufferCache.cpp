@@ -307,15 +307,101 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
-			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
-			}
+			DownloadForRead(buffer, start, end - start);
 		}
 		if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
 		}
 	});
+}
+
+void BufferCache::DownloadForRead(Buffer& buffer, uint64_t start, uint64_t size) {
+	static const bool batch = [] {
+		const char* value   = std::getenv("KYTY_READBACK_BATCH");
+		const bool  enabled = value != nullptr && value[0] == '1';
+		if (enabled) {
+			Log::WriteToConsoleAndLog(
+			    "Buffer cache: batching recent CPU readbacks into one GPU wait "
+			    "(KYTY_READBACK_BATCH)\n");
+		}
+		return enabled;
+	}();
+	if (!batch) {
+		if (DownloadBufferMemory<false>(buffer, start, size)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(start, size);
+		}
+		return;
+	}
+
+	// Every read of GPU-written memory waits for the GPU to finish all recorded work. Windows the
+	// guest read in recent frames and the GPU has written again are downloaded under the same
+	// wait, as if read now, so their next read in this frame does not wait again. A window the
+	// GPU writes after this keeps its GPU-modified mark and is downloaded on its next read.
+	constexpr size_t   MaxHotReadbacks   = 32;
+	constexpr size_t   MaxBatchedWindows = 8;
+	constexpr int      HotFrames         = 120;
+	constexpr uint32_t MinReads          = 2;
+	const int          frame             = m_scheduler.Context().GetGpu().GetFrameNum();
+
+	struct Downloaded {
+		uint64_t start;
+		uint64_t size;
+	};
+	std::vector<Downloaded> downloaded;
+	if (DownloadBufferMemory<true>(buffer, start, size)) {
+		downloaded.push_back({start, size});
+	}
+
+	std::erase_if(m_hot_readbacks, [frame](const HotReadback& hot) {
+		return frame - hot.last_frame > HotFrames;
+	});
+	auto self = std::ranges::find_if(m_hot_readbacks, [&](const HotReadback& hot) {
+		return hot.start == start && hot.size == size;
+	});
+	if (self != m_hot_readbacks.end()) {
+		self->last_frame = frame;
+		self->reads++;
+	} else {
+		if (m_hot_readbacks.size() >= MaxHotReadbacks) {
+			m_hot_readbacks.erase(std::ranges::min_element(
+			    m_hot_readbacks, {}, [](const HotReadback& hot) { return hot.last_frame; }));
+		}
+		m_hot_readbacks.push_back({start, size, frame, 1});
+	}
+
+	size_t batched = 0;
+	for (const auto& hot: m_hot_readbacks) {
+		if (batched == MaxBatchedWindows) {
+			break;
+		}
+		if (hot.reads < MinReads || (hot.start < start + size && start < hot.start + hot.size) ||
+		    !IsRegionGpuModified(hot.start, hot.size)) {
+			continue;
+		}
+		// Only a window one existing buffer holds: a lookup must not create or merge buffers.
+		const auto* owner_id = m_page_table.Find(hot.start >> PageTable::kPageBits);
+		if (owner_id == nullptr || !*owner_id ||
+		    !m_slot_buffers[*owner_id].IsInBounds(hot.start, hot.size)) {
+			continue;
+		}
+		if (DownloadBufferMemory<true>(m_slot_buffers[*owner_id], hot.start, hot.size)) {
+			downloaded.push_back({hot.start, hot.size});
+			batched++;
+		}
+	}
+	if (downloaded.empty()) {
+		return;
+	}
+
+	const Common::DebugCounters::ScopedWaitReason reason(
+	    Common::DebugCounters::WaitReason::Readback);
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	for (const auto& range: downloaded) {
+		m_memory_tracker.UnmarkRegionAsGpuModified(range.start, range.size);
+	}
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {

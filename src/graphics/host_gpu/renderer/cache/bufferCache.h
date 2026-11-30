@@ -155,6 +155,9 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	// Downloads the window around a guest CPU read of GPU-written memory and, with
+	// KYTY_READBACK_BATCH=1, the GPU-written windows the guest read recently, under one wait.
+	void               DownloadForRead(Buffer& buffer, uint64_t start, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -173,6 +176,14 @@ private:
 	RangeSet                                          m_bda_sync;
 	// Set under the mutex whenever m_bda_sync gains a range, so draws skip the lock when empty.
 	std::atomic_bool                                  m_bda_sync_pending {false};
+	// Windows the guest CPU read back recently; GPU thread only.
+	struct HotReadback {
+		uint64_t start      = 0;
+		uint64_t size       = 0;
+		int      last_frame = 0;
+		uint32_t reads      = 0;
+	};
+	std::vector<HotReadback>                          m_hot_readbacks;
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
