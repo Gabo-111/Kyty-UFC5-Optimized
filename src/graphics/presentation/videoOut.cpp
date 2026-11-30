@@ -1754,10 +1754,24 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	int32_t attribute3 = 0;
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE", &attribute);
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
+	// KYTY_OUTPUT_1080P=1 reports a 1080p display whatever param.json allows. Games that size
+	// their flip buffers and output passes from this status then render them at a quarter of the
+	// 4K pixels (EA SPORTS UFC 5 registers 3840x2160 flip buffers right after asking).
+	static const bool force_1080p = [] {
+		const char* value   = std::getenv("KYTY_OUTPUT_1080P");
+		const bool  enabled = value != nullptr && value[0] == '1';
+		if (enabled) {
+			Log::WriteToConsoleAndLog("Video out: reporting a 1080p display (KYTY_OUTPUT_1080P)\n");
+		}
+		return enabled;
+	}();
 	ctx->mutex.Lock();
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
 	status->resolution =
-	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	    force_1080p ||
+	            ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160)
+	        ? 1u
+	        : 2u;
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
