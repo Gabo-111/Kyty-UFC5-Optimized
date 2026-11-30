@@ -2,7 +2,10 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+
+#include <chrono>
 
 namespace Libs::Graphics {
 
@@ -48,10 +51,25 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
-	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
-	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	// Waits on the guest GPU thread stall command translation; other threads (present pacing,
+	// interrupt delivery) wait by design. Count them apart so the overlay tells which it is.
+	const bool on_gpu_thread = Common::DebugCounters::Enabled() && GuestGpu::IsGpuThread();
+	const auto gpu_thread_start =
+	    on_gpu_thread ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	{
+		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
+		                                         Common::DebugCounters::Counter::GpuWaitNs);
+		const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	}
+	if (on_gpu_thread) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuThreadWaits);
+		Common::DebugCounters::Add(
+		    Common::DebugCounters::Counter::GpuThreadWaitNs,
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                              std::chrono::steady_clock::now() - gpu_thread_start)
+		                              .count()));
+	}
 	Refresh();
 }
 

@@ -20,6 +20,8 @@ enum class Counter {
 	QueueSubmits,
 	GpuWaits, // CPU blocked on a GPU timeline semaphore.
 	GpuWaitNs,
+	GpuThreadWaits, // The subset on the guest GPU thread: command translation stalls meanwhile.
+	GpuThreadWaitNs,
 	GpuFaults, // Guest writes to GPU-tracked memory.
 	ShadersCompiled,
 	ShaderCompileNs,
