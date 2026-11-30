@@ -384,6 +384,11 @@ void GpuActivityRows(const Snapshot& shown) {
 	Row("  on GPU thread",
 	    Fmt("%.0f ms/s  (%.0f waits/s)", stalled_ms, Rate(shown, Counter::GpuThreadWaits)),
 	    LevelColor(stalled_ms, 50.0, 200.0));
+	const auto readback_ms  = Rate(shown, Counter::GpuThreadReadbackWaitNs) / 1e6;
+	const auto occlusion_ms = Rate(shown, Counter::GpuThreadOcclusionWaitNs) / 1e6;
+	Row("    readback/occl/other",
+	    Fmt("%.0f / %.0f / %.0f ms/s", readback_ms, occlusion_ms,
+	        std::max(0.0, stalled_ms - readback_ms - occlusion_ms)));
 	Row("DCC/CMASK readbacks",
 	    Fmt("%.0f ms/s  (%.0f/s)", Rate(shown, Counter::ColorMetadataReadbackNs) / 1e6,
 	        Rate(shown, Counter::ColorMetadataReadbacks)));

@@ -22,6 +22,8 @@ enum class Counter {
 	GpuWaitNs,
 	GpuThreadWaits, // The subset on the guest GPU thread: command translation stalls meanwhile.
 	GpuThreadWaitNs,
+	GpuThreadReadbackWaitNs,  // Of those: buffer data the guest CPU reads back.
+	GpuThreadOcclusionWaitNs, // Of those: occlusion query results.
 	GpuFaults, // Guest writes to GPU-tracked memory.
 	ShadersCompiled,
 	ShaderCompileNs,
@@ -72,6 +74,31 @@ inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 inline void SetEnabled(bool enabled) noexcept {
 	Detail::g_enabled.store(enabled, std::memory_order_relaxed);
 }
+
+// Why the current thread waits on the GPU, for the overlay's breakdown of GPU thread waits.
+enum class WaitReason : uint8_t { Other, Readback, Occlusion };
+
+namespace Detail {
+inline thread_local WaitReason t_wait_reason = WaitReason::Other;
+} // namespace Detail
+
+[[nodiscard]] inline WaitReason CurrentWaitReason() noexcept {
+	return Detail::t_wait_reason;
+}
+
+// Tags the GPU waits made in its scope.
+class ScopedWaitReason final {
+public:
+	explicit ScopedWaitReason(WaitReason reason) noexcept: m_previous(Detail::t_wait_reason) {
+		Detail::t_wait_reason = reason;
+	}
+	~ScopedWaitReason() { Detail::t_wait_reason = m_previous; }
+	ScopedWaitReason(const ScopedWaitReason&)            = delete;
+	ScopedWaitReason& operator=(const ScopedWaitReason&) = delete;
+
+private:
+	WaitReason m_previous;
+};
 
 inline void Add(Counter counter, uint64_t value = 1) noexcept {
 	if (!Enabled()) {
