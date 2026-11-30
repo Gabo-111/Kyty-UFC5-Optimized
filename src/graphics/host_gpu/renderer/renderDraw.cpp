@@ -35,9 +35,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -429,6 +433,115 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
 
 	const auto& vs = sh_ctx.GetVs();
 	return vs.es_regs.data_addr != 0;
+}
+
+namespace {
+
+// Draws grouped by where they render: color target count and size, depth target size, layer,
+// address and whether depth is written. Shadow maps show up as depth-only targets whose size
+// differs from the screen's.
+struct DrawStatKey {
+	uint32_t colors       = 0;
+	uint32_t color_width  = 0;
+	uint32_t color_height = 0;
+	uint32_t depth_width  = 0;
+	uint32_t depth_height = 0;
+	uint32_t depth_layer  = 0;
+	uint64_t depth_address = 0;
+	bool     depth_write  = false;
+
+	bool operator<(const DrawStatKey& other) const {
+		return std::tie(colors, color_width, color_height, depth_width, depth_height, depth_layer,
+		                depth_address, depth_write) <
+		       std::tie(other.colors, other.color_width, other.color_height, other.depth_width,
+		                other.depth_height, other.depth_layer, other.depth_address,
+		                other.depth_write);
+	}
+};
+
+struct DrawStatValue {
+	uint64_t draws     = 0;
+	uint64_t indirect  = 0;
+	uint64_t instances = 0;
+	uint64_t indices   = 0;
+};
+
+struct DrawStats {
+	std::map<DrawStatKey, DrawStatValue>  draws;
+	uint64_t                              dispatches = 0;
+	uint64_t                              frames     = 0;
+	std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+};
+
+bool DrawStatsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+DrawStats& GetDrawStats() {
+	static DrawStats stats;
+	return stats;
+}
+
+void WriteDrawStats(DrawStats& stats) {
+	if (stats.frames == 0) {
+		return;
+	}
+	FILE* out = std::fopen("draw_stats.txt", "a");
+	if (out == nullptr) {
+		return;
+	}
+	std::vector<std::pair<DrawStatKey, DrawStatValue>> sorted(stats.draws.begin(), stats.draws.end());
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+	uint64_t total = 0;
+	for (const auto& entry: sorted) total += entry.second.draws;
+	const double frames = static_cast<double>(stats.frames);
+	std::fprintf(out, "=== %llu frames: %.0f draws/frame, %.0f dispatches/frame ===\n",
+	             static_cast<unsigned long long>(stats.frames), static_cast<double>(total) / frames,
+	             static_cast<double>(stats.dispatches) / frames);
+	std::fprintf(out, "  draws/frame   share  indirect  instances  indices/frame  target\n");
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); i++) {
+		const auto& [key, value] = sorted[i];
+		std::fprintf(out, "  %10.1f  %5.1f%%  %8.1f  %9.1f  %13.0f  color %u x %ux%u, depth %ux%u layer %u @%llx%s\n",
+		             static_cast<double>(value.draws) / frames,
+		             100.0 * static_cast<double>(value.draws) / static_cast<double>(std::max<uint64_t>(total, 1)),
+		             static_cast<double>(value.indirect) / frames,
+		             static_cast<double>(value.instances) / frames,
+		             static_cast<double>(value.indices) / frames, key.colors, key.color_width,
+		             key.color_height, key.depth_width, key.depth_height, key.depth_layer,
+		             static_cast<unsigned long long>(key.depth_address),
+		             key.depth_write ? " write" : "");
+	}
+	std::fprintf(out, "\n");
+	std::fclose(out);
+	stats.draws.clear();
+	stats.dispatches = 0;
+	stats.frames     = 0;
+}
+
+} // namespace
+
+void DrawStatsDispatch() {
+	if (DrawStatsEnabled()) {
+		GetDrawStats().dispatches++;
+	}
+}
+
+void DrawStatsFrameEnd() {
+	if (!DrawStatsEnabled()) {
+		return;
+	}
+	auto& stats = GetDrawStats();
+	stats.frames++;
+	if (const auto now = std::chrono::steady_clock::now();
+	    now - stats.last_write >= std::chrono::seconds {5}) {
+		stats.last_write = now;
+		WriteDrawStats(stats);
+	}
 }
 
 struct DrawCallInfo {
@@ -1240,6 +1353,28 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+	if (DrawStatsEnabled()) {
+		DrawStatKey key;
+		key.colors = m_targets.color_count;
+		if (m_targets.color_count != 0) {
+			const auto extent = m_targets.colors[0].Extent();
+			key.color_width   = extent.width;
+			key.color_height  = extent.height;
+		}
+		const auto& depth = m_targets.depth;
+		if (!depth.desc.info.data.Empty()) {
+			key.depth_width   = depth.desc.info.extent.width;
+			key.depth_height  = depth.desc.info.extent.height;
+			key.depth_layer   = depth.desc.view_info.base_layer;
+			key.depth_address = depth.desc.info.data.address;
+			key.depth_write   = depth.depth_write_enable;
+		}
+		auto& value = GetDrawStats().draws[key];
+		value.draws++;
+		value.indirect += emit.indirect.address != 0 ? 1u : 0u;
+		value.instances += draw.instance_count;
+		value.indices += static_cast<uint64_t>(draw.index_count) * std::max(draw.instance_count, 1u);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
 	if (shader_write_stages) {

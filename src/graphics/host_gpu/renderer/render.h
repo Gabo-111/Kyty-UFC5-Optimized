@@ -30,6 +30,11 @@ class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
 
+// KYTY_DRAW_STATS=1: per-frame draw counts by render-target signature, written every 5 s to
+// draw_stats.txt in the working folder. GPU thread only.
+void DrawStatsDispatch();
+void DrawStatsFrameEnd();
+
 enum class DrawOffsetSource : uint8_t {
 	DrawState,
 	IndirectArgs,
