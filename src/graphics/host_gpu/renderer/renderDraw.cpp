@@ -1124,7 +1124,18 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	// A pipeline still being created skips the draw, unless the draw writes buffers: later work
+	// reads those writes, so it waits instead.
+	bool writes_buffers = state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage);
+	for (const auto& stage: vertex_stages) {
+		writes_buffers |= HasShaderBufferWrites(stage.stage);
+	}
+	auto* pipeline_ready =
+	    m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets, !writes_buffers);
+	if (pipeline_ready == nullptr) {
+		return;
+	}
+	auto& pipeline = *pipeline_ready;
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
