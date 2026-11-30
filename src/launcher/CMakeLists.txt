@@ -97,7 +97,7 @@ if(WIN32)
 	)
 endif()
 
-set(launcher_name "kyty_launcher")
+set(launcher_name "kyty_optimized")
 if(APPLE)
 	set(launcher_name "KytyPS5")
 endif()
