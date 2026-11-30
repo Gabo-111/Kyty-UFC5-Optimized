@@ -1124,14 +1124,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	// A pipeline still being created skips the draw, unless the draw writes buffers: later work
-	// reads those writes, so it waits instead.
+	// A pipeline still being created skips the draw only for indexed geometry (more than a quad's
+	// six indices, or indirect), whose absence for a few frames shows as pop-in. Full-screen and
+	// other non-indexed passes wait: skipping one left targets that later frames feed back, such
+	// as exposure, corrupt (UFC 5 turned white). Draws that write buffers wait too, since later
+	// work reads those writes.
 	bool writes_buffers = state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage);
 	for (const auto& stage: vertex_stages) {
 		writes_buffers |= HasShaderBufferWrites(stage.stage);
 	}
-	auto* pipeline_ready =
-	    m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets, !writes_buffers);
+	const bool geometry =
+	    draw.indexed && (emit.indirect.address != 0 || draw.index_count > 6);
+	auto* pipeline_ready = m_context.GetPipelineCache().GetGraphicsPipeline(
+	    buffer, state, m_targets, geometry && !writes_buffers);
 	if (pipeline_ready == nullptr) {
 		return;
 	}
