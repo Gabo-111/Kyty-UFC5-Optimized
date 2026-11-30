@@ -481,6 +481,46 @@ bool DrawStatsEnabled() {
 	return enabled;
 }
 
+// Flips seen by the GPU thread; counts with or without KYTY_DRAW_STATS.
+uint64_t g_frame_index = 0;
+
+// KYTY_SHADOW_INTERVAL=N renders the shadow atlas (a depth-only target of 4096x4096 or more, with
+// every color target masked off) on one frame in N; 0 never renders it. Skipped draws are dropped
+// before their shaders and resources are looked up, which is most of a draw's cost on the GPU
+// thread. In EA SPORTS UFC 5 about half of each frame's draws go to an 8192x8192 shadow atlas.
+bool SkipShadowAtlasDraw(const CommandBuffer& buffer) {
+	static const int64_t interval = [] {
+		const char* value = std::getenv("KYTY_SHADOW_INTERVAL");
+		if (value == nullptr || *value == '\0') {
+			return int64_t {1};
+		}
+		const auto parsed = std::strtoll(value, nullptr, 10);
+		const auto result = std::clamp<int64_t>(parsed, 0, 16);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shadows: rendering the shadow atlas {} (KYTY_SHADOW_INTERVAL={})\n",
+		    result == 0 ? std::string("never") : fmt::format("on one frame in {}", result), result));
+		return result;
+	}();
+	if (interval == 1) {
+		return false;
+	}
+	if (interval > 1 && g_frame_index % static_cast<uint64_t>(interval) == 0) {
+		return false;
+	}
+	const auto& hw = buffer.GetRegisters();
+	if (hw.GetRenderTargetMask() != 0) {
+		return false;
+	}
+	const auto& z = hw.GetDepthRenderTarget();
+	if (z.z_info.format == Prospero::DepthFormat::kInvalid || !z.size.valid ||
+	    !hw.GetDepthControl().z_write_enable) {
+		return false;
+	}
+	const uint32_t width  = static_cast<uint32_t>(z.size.x_max) + 1u;
+	const uint32_t height = static_cast<uint32_t>(z.size.y_max) + 1u;
+	return width >= 4096 && height >= 4096;
+}
+
 DrawStats& GetDrawStats() {
 	static DrawStats stats;
 	return stats;
@@ -532,6 +572,7 @@ void DrawStatsDispatch() {
 }
 
 void DrawStatsFrameEnd() {
+	g_frame_index++;
 	if (!DrawStatsEnabled()) {
 		return;
 	}
@@ -1492,6 +1533,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	if (SkipShadowAtlasDraw(buffer)) {
+		return true;
+	}
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;
@@ -1553,6 +1597,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		ResetBindings();
+		return true;
+	}
+	if (SkipShadowAtlasDraw(buffer)) {
 		ResetBindings();
 		return true;
 	}
