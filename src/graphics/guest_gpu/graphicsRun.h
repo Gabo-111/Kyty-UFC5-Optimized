@@ -45,6 +45,10 @@ public:
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
 private:
+	// Submits work whose flush was deferred once no queued work can run now. Takes the queue
+	// mutex. `fronts_unblock`: the item just processed completed, which unblocks queue fronts.
+	void SubmitDeferredIfIdle(bool fronts_unblock);
+
 	static constexpr uint32_t ComputePipeCount     = 7;
 	static constexpr uint32_t QueuesPerComputePipe = 8;
 	static constexpr uint32_t ComputeQueueCount    = ComputePipeCount * QueuesPerComputePipe;

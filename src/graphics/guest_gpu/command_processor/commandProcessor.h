@@ -65,7 +65,8 @@ public:
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();
-	void            BufferFlush();
+	// `coalesce` lets the scheduler defer the submit (CommandScheduler::FlushCoalesced).
+	void            BufferFlush(bool coalesce = false);
 	void            BufferWait();
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
