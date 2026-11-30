@@ -744,11 +744,16 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
+	m_bda_sync_pending.store(true, std::memory_order_release);
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	if (!HasPendingBdaSync()) {
+		return;
+	}
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
+		m_bda_sync_pending.store(false, std::memory_order_relaxed);
 		return std::exchange(m_bda_sync, {});
 	}();
 	std::vector<vk::BufferCopy> copies;

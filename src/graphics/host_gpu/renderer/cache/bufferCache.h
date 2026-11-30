@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <span>
@@ -56,6 +57,9 @@ public:
 	// Stops write-watching the range's pages ahead of a sequential CPU write, so the guest does
 	// not fault on each of them. GPU-modified pages are left watched; nothing is read back.
 	void                   InvalidateMemoryAhead(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     HasPendingBdaSync() const noexcept {
+		return m_bda_sync_pending.load(std::memory_order_acquire);
+	}
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
@@ -167,7 +171,8 @@ private:
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
-
+	// Set under the mutex whenever m_bda_sync gains a range, so draws skip the lock when empty.
+	std::atomic_bool                                  m_bda_sync_pending {false};
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
