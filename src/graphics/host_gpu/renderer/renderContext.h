@@ -77,6 +77,9 @@ private:
 
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+	// After a write fault that continues a thread's ascending run of faults, unwatches the
+	// buffer pages right after it.
+	void InvalidateBuffersAhead(uint64_t fault_vaddr) noexcept;
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;

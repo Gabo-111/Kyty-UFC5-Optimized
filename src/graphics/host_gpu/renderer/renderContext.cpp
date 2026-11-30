@@ -7,6 +7,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace Libs::Graphics {
 
@@ -74,10 +75,41 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		InvalidateBuffersAhead(fault_vaddr);
 	} else {
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
 	return true;
+}
+
+void RenderContext::InvalidateBuffersAhead(uint64_t fault_vaddr) noexcept {
+	// Each write fault costs an exception and a protection change for one 4 KiB page, so a guest
+	// filling a buffer front to back faults once per page. Once a thread's faults ascend, the
+	// pages after the fault are unwatched with it. Pages unwatched early cost only an upload of
+	// bytes the guest may not have changed; textures and the image heap keep per-page faults,
+	// since invalidating them early would re-upload whole images.
+	static const uint64_t ahead_pages = [] {
+		const char* value = std::getenv("KYTY_FAULT_AHEAD_PAGES");
+		return value != nullptr ? std::min<uint64_t>(std::strtoull(value, nullptr, 10), 255)
+		                        : uint64_t {15};
+	}();
+	if (ahead_pages == 0) {
+		return;
+	}
+	thread_local uint64_t last_page = 0;
+	const uint64_t        page      = fault_vaddr / TRACKER_PAGE_SIZE;
+	// The next fault of a run lands right after the pages a previous fault unwatched.
+	const bool ascending = page > last_page && page <= last_page + ahead_pages + 1;
+	last_page            = page;
+	if (!ascending) {
+		return;
+	}
+	const uint64_t start = (page + 1) * TRACKER_PAGE_SIZE;
+	const uint64_t size  = ahead_pages * TRACKER_PAGE_SIZE;
+	if (!IsMapped(start, size) || m_texture_cache.WriteBackTick(start, size) != 0) {
+		return;
+	}
+	m_buffer_cache.InvalidateMemoryAhead(start, size);
 }
 
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {

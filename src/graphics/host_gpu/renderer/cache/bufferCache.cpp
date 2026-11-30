@@ -283,6 +283,12 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+void BufferCache::InvalidateMemoryAhead(uint64_t vaddr, uint64_t size) {
+	// A region with GPU-modified pages would need a read-back first; it stays watched instead.
+	m_memory_tracker.InvalidateRegion(vaddr, size, [] {});
+	QueueBdaSync(vaddr, size);
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
