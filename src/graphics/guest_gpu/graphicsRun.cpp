@@ -223,8 +223,12 @@ void CommandProcessor::BufferInit() {
 	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
 }
 
-void CommandProcessor::BufferFlush() {
-	GetScheduler().Flush();
+void CommandProcessor::BufferFlush(bool coalesce) {
+	if (coalesce) {
+		GetScheduler().FlushCoalesced();
+	} else {
+		GetScheduler().Flush();
+	}
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
 }
@@ -476,6 +480,7 @@ void GuestGpu::ThreadRun(void* data) {
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				command();
 			}
+			gpu->SubmitDeferredIfIdle(false);
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
@@ -490,6 +495,7 @@ void GuestGpu::ThreadRun(void* data) {
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			return gpu->Process(submission);
 		}();
+		gpu->SubmitDeferredIfIdle(complete);
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
@@ -510,6 +516,21 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::SubmitDeferredIfIdle(bool fronts_unblock) {
+	bool runnable = false;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		runnable = !m_commands.empty();
+		for (const auto& queue: m_queues) {
+			runnable |= !queue.empty() && (fronts_unblock || !queue.front().blocked);
+		}
+	}
+	// Idle with deferred work: submit it before sleeping, so the host GPU is not left waiting.
+	if (!runnable) {
+		m_renderer.GetCommandScheduler().FlushDeferred();
+	}
+}
+
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 
@@ -521,7 +542,7 @@ bool GuestGpu::Process(Submission& submission) {
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
-				cp.BufferFlush();
+				cp.BufferFlush(true);
 			}
 			break;
 		case SubmissionType::FlipPreparation:
@@ -1081,6 +1102,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	}
 	m_renderer.GetOcclusionQueries().Publish();
 
+	DrawStatsFrameEnd();
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(
@@ -1089,6 +1111,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	DrawStatsFrameEnd();
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(

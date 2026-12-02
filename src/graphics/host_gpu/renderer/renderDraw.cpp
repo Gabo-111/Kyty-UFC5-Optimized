@@ -35,9 +35,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -429,6 +433,156 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
 
 	const auto& vs = sh_ctx.GetVs();
 	return vs.es_regs.data_addr != 0;
+}
+
+namespace {
+
+// Draws grouped by where they render: color target count and size, depth target size, layer,
+// address and whether depth is written. Shadow maps show up as depth-only targets whose size
+// differs from the screen's.
+struct DrawStatKey {
+	uint32_t colors       = 0;
+	uint32_t color_width  = 0;
+	uint32_t color_height = 0;
+	uint32_t depth_width  = 0;
+	uint32_t depth_height = 0;
+	uint32_t depth_layer  = 0;
+	uint64_t depth_address = 0;
+	bool     depth_write  = false;
+
+	bool operator<(const DrawStatKey& other) const {
+		return std::tie(colors, color_width, color_height, depth_width, depth_height, depth_layer,
+		                depth_address, depth_write) <
+		       std::tie(other.colors, other.color_width, other.color_height, other.depth_width,
+		                other.depth_height, other.depth_layer, other.depth_address,
+		                other.depth_write);
+	}
+};
+
+struct DrawStatValue {
+	uint64_t draws     = 0;
+	uint64_t indirect  = 0;
+	uint64_t instances = 0;
+	uint64_t indices   = 0;
+};
+
+struct DrawStats {
+	std::map<DrawStatKey, DrawStatValue>  draws;
+	uint64_t                              dispatches = 0;
+	uint64_t                              frames     = 0;
+	std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+};
+
+bool DrawStatsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// Flips seen by the GPU thread; counts with or without KYTY_DRAW_STATS.
+uint64_t g_frame_index = 0;
+
+// KYTY_SHADOW_INTERVAL=N renders the shadow atlas (a depth-only target of 4096x4096 or more, with
+// every color target masked off) on one frame in N; 0 never renders it. Skipped draws are dropped
+// before their shaders and resources are looked up, which is most of a draw's cost on the GPU
+// thread. In EA SPORTS UFC 5 about half of each frame's draws go to an 8192x8192 shadow atlas.
+bool SkipShadowAtlasDraw(const CommandBuffer& buffer) {
+	static const int64_t interval = [] {
+		const char* value = std::getenv("KYTY_SHADOW_INTERVAL");
+		if (value == nullptr || *value == '\0') {
+			return int64_t {1};
+		}
+		const auto parsed = std::strtoll(value, nullptr, 10);
+		const auto result = std::clamp<int64_t>(parsed, 0, 16);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shadows: rendering the shadow atlas {} (KYTY_SHADOW_INTERVAL={})\n",
+		    result == 0 ? std::string("never") : fmt::format("on one frame in {}", result), result));
+		return result;
+	}();
+	if (interval == 1) {
+		return false;
+	}
+	if (interval > 1 && g_frame_index % static_cast<uint64_t>(interval) == 0) {
+		return false;
+	}
+	const auto& hw = buffer.GetRegisters();
+	if (hw.GetRenderTargetMask() != 0) {
+		return false;
+	}
+	const auto& z = hw.GetDepthRenderTarget();
+	if (z.z_info.format == Prospero::DepthFormat::kInvalid || !z.size.valid ||
+	    !hw.GetDepthControl().z_write_enable) {
+		return false;
+	}
+	const uint32_t width  = static_cast<uint32_t>(z.size.x_max) + 1u;
+	const uint32_t height = static_cast<uint32_t>(z.size.y_max) + 1u;
+	return width >= 4096 && height >= 4096;
+}
+
+DrawStats& GetDrawStats() {
+	static DrawStats stats;
+	return stats;
+}
+
+void WriteDrawStats(DrawStats& stats) {
+	if (stats.frames == 0) {
+		return;
+	}
+	FILE* out = std::fopen("draw_stats.txt", "a");
+	if (out == nullptr) {
+		return;
+	}
+	std::vector<std::pair<DrawStatKey, DrawStatValue>> sorted(stats.draws.begin(), stats.draws.end());
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+	uint64_t total = 0;
+	for (const auto& entry: sorted) total += entry.second.draws;
+	const double frames = static_cast<double>(stats.frames);
+	std::fprintf(out, "=== %llu frames: %.0f draws/frame, %.0f dispatches/frame ===\n",
+	             static_cast<unsigned long long>(stats.frames), static_cast<double>(total) / frames,
+	             static_cast<double>(stats.dispatches) / frames);
+	std::fprintf(out, "  draws/frame   share  indirect  instances  indices/frame  target\n");
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); i++) {
+		const auto& [key, value] = sorted[i];
+		std::fprintf(out, "  %10.1f  %5.1f%%  %8.1f  %9.1f  %13.0f  color %u x %ux%u, depth %ux%u layer %u @%llx%s\n",
+		             static_cast<double>(value.draws) / frames,
+		             100.0 * static_cast<double>(value.draws) / static_cast<double>(std::max<uint64_t>(total, 1)),
+		             static_cast<double>(value.indirect) / frames,
+		             static_cast<double>(value.instances) / frames,
+		             static_cast<double>(value.indices) / frames, key.colors, key.color_width,
+		             key.color_height, key.depth_width, key.depth_height, key.depth_layer,
+		             static_cast<unsigned long long>(key.depth_address),
+		             key.depth_write ? " write" : "");
+	}
+	std::fprintf(out, "\n");
+	std::fclose(out);
+	stats.draws.clear();
+	stats.dispatches = 0;
+	stats.frames     = 0;
+}
+
+} // namespace
+
+void DrawStatsDispatch() {
+	if (DrawStatsEnabled()) {
+		GetDrawStats().dispatches++;
+	}
+}
+
+void DrawStatsFrameEnd() {
+	g_frame_index++;
+	if (!DrawStatsEnabled()) {
+		return;
+	}
+	auto& stats = GetDrawStats();
+	stats.frames++;
+	if (const auto now = std::chrono::steady_clock::now();
+	    now - stats.last_write >= std::chrono::seconds {5}) {
+		stats.last_write = now;
+		WriteDrawStats(stats);
+	}
 }
 
 struct DrawCallInfo {
@@ -1124,7 +1278,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	// A pipeline still being created skips the draw only for indexed geometry (more than a quad's
+	// six indices, or indirect), whose absence for a few frames shows as pop-in. Full-screen and
+	// other non-indexed passes wait: skipping one left targets that later frames feed back, such
+	// as exposure, corrupt (UFC 5 turned white). Draws that write buffers wait too, since later
+	// work reads those writes.
+	bool writes_buffers = state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage);
+	for (const auto& stage: vertex_stages) {
+		writes_buffers |= HasShaderBufferWrites(stage.stage);
+	}
+	const bool geometry =
+	    draw.indexed && (emit.indirect.address != 0 || draw.index_count > 6);
+	auto* pipeline_ready = m_context.GetPipelineCache().GetGraphicsPipeline(
+	    buffer, state, m_targets, geometry && !writes_buffers);
+	if (pipeline_ready == nullptr) {
+		return;
+	}
+	auto& pipeline = *pipeline_ready;
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
@@ -1224,6 +1394,28 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+	if (DrawStatsEnabled()) {
+		DrawStatKey key;
+		key.colors = m_targets.color_count;
+		if (m_targets.color_count != 0) {
+			const auto extent = m_targets.colors[0].Extent();
+			key.color_width   = extent.width;
+			key.color_height  = extent.height;
+		}
+		const auto& depth = m_targets.depth;
+		if (!depth.desc.info.data.Empty()) {
+			key.depth_width   = depth.desc.info.extent.width;
+			key.depth_height  = depth.desc.info.extent.height;
+			key.depth_layer   = depth.desc.view_info.base_layer;
+			key.depth_address = depth.desc.info.data.address;
+			key.depth_write   = depth.depth_write_enable;
+		}
+		auto& value = GetDrawStats().draws[key];
+		value.draws++;
+		value.indirect += emit.indirect.address != 0 ? 1u : 0u;
+		value.instances += draw.instance_count;
+		value.indices += static_cast<uint64_t>(draw.index_count) * std::max(draw.instance_count, 1u);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
 	if (shader_write_stages) {
@@ -1341,6 +1533,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	if (SkipShadowAtlasDraw(buffer)) {
+		return true;
+	}
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;
@@ -1402,6 +1597,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		ResetBindings();
+		return true;
+	}
+	if (SkipShadowAtlasDraw(buffer)) {
 		ResetBindings();
 		return true;
 	}

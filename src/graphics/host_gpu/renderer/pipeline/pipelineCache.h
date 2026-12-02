@@ -14,17 +14,21 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -204,8 +208,10 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
-	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
-	                              const DrawTargets& targets);
+	// With KYTY_ASYNC_PIPELINES=1 and allow_async, a pipeline that is not created yet is created
+	// on a worker thread and null is returned until it is ready, so the caller skips the draw.
+	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                              const DrawTargets& targets, bool allow_async = false);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
@@ -261,6 +267,32 @@ private:
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+
+	// Asynchronous graphics pipeline creation (KYTY_ASYNC_PIPELINES=1). Jobs copy their modules:
+	// a program's module vector can grow, and move them, while a job runs.
+	struct AsyncJob {
+		GraphicsPipelineKey                        key;
+		std::array<std::optional<ShaderModule>, 4> modules;
+	};
+	struct AsyncResult {
+		GraphicsPipelineKey key;
+		Pipeline            pipeline;
+	};
+	void AsyncCompileThread(std::stop_token stop);
+	// GPU thread: moves finished pipelines into the map; `store` also records them.
+	void DrainAsyncPipelines(bool store = true);
+	void WaitAsyncPipeline(const GraphicsPipelineKey& key);
+	void StopAsyncCompiler();
+	bool m_async_enabled = false;
+	// Keys queued or compiling; GPU thread only.
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_compiling;
+	std::mutex                  m_async_mutex;
+	std::condition_variable_any m_async_jobs_cv;
+	std::condition_variable_any m_async_done_cv;
+	std::deque<AsyncJob>        m_async_jobs;
+	std::vector<AsyncResult>    m_async_done;
+	std::atomic_bool            m_async_ready {false};
+	std::jthread                m_async_thread;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,

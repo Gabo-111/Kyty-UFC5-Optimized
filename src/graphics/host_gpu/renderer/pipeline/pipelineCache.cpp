@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -401,9 +402,16 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	if (const char* value = std::getenv("KYTY_ASYNC_PIPELINES"); value != nullptr && value[0] == '1') {
+		m_async_enabled = true;
+		m_async_thread  = std::jthread([this](std::stop_token stop) { AsyncCompileThread(stop); });
+		Log::WriteToConsoleAndLog(
+		    "Pipelines: creating new graphics pipelines asynchronously (KYTY_ASYNC_PIPELINES)\n");
+	}
 }
 
 PipelineCache::~PipelineCache() {
+	StopAsyncCompiler();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -822,15 +830,19 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	return module;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
+PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
-                                                            const DrawTargets&     targets) {
+                                                            const DrawTargets&     targets,
+                                                            bool                   allow_async) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
+	if (m_async_enabled) {
+		DrainAsyncPipelines();
+	}
 
 	const bool ps_active    = state.ps_active;
 	const bool tessellation = vertex_info.size() == 3;
@@ -995,7 +1007,13 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
-		return pipeline;
+		if (m_async_enabled && pipeline.pipeline == nullptr && m_async_compiling.contains(key)) {
+			if (allow_async) {
+				return nullptr;
+			}
+			WaitAsyncPipeline(key);
+		}
+		return &pipeline;
 	}
 
 	if (graphics_debug_dump_enabled()) {
@@ -1003,6 +1021,22 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		if (ps_active) {
 			ShaderDbgDumpInputInfo(ps_input_info);
 		}
+	}
+
+	if (m_async_enabled && allow_async) {
+		AsyncJob job {.key = key};
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (stages[i] != nullptr) {
+				job.modules[i] = *stages[i];
+			}
+		}
+		m_async_compiling.insert(key);
+		{
+			std::lock_guard lock(m_async_mutex);
+			m_async_jobs.push_back(std::move(job));
+		}
+		m_async_jobs_cv.notify_one();
+		return nullptr;
 	}
 
 	{
@@ -1014,7 +1048,84 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	StorePipeline(key);
 	CheckpointDriverCache();
 
-	return pipeline;
+	return &pipeline;
+}
+
+void PipelineCache::AsyncCompileThread(std::stop_token stop) {
+	for (;;) {
+		AsyncJob job;
+		{
+			std::unique_lock lock(m_async_mutex);
+			if (!m_async_jobs_cv.wait(lock, stop, [this] { return !m_async_jobs.empty(); })) {
+				return;
+			}
+			job = std::move(m_async_jobs.front());
+			m_async_jobs.pop_front();
+		}
+		std::array<const ShaderModule*, 4> stages {};
+		for (size_t i = 0; i < stages.size(); i++) {
+			stages[i] = job.modules[i] ? &*job.modules[i] : nullptr;
+		}
+		Pipeline pipeline;
+		{
+			Common::DebugCounters::ScopedTimer timer(
+			    Common::DebugCounters::Counter::PipelinesCreated,
+			    Common::DebugCounters::Counter::PipelineCreateNs,
+			    Common::DebugCounters::Peak::PipelineCreateNs);
+			// The driver cache is internally synchronized; the GPU thread may create meanwhile.
+			CreatePipelineInternal(m_graphics, pipeline, job.key, stages, m_driver_cache);
+		}
+		{
+			std::lock_guard lock(m_async_mutex);
+			m_async_done.push_back({std::move(job.key), pipeline});
+			m_async_ready.store(true, std::memory_order_release);
+		}
+		m_async_done_cv.notify_all();
+	}
+}
+
+void PipelineCache::DrainAsyncPipelines(bool store) {
+	if (!m_async_ready.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::vector<AsyncResult> done;
+	{
+		std::lock_guard lock(m_async_mutex);
+		done.swap(m_async_done);
+		m_async_ready.store(false, std::memory_order_relaxed);
+	}
+	for (auto& result: done) {
+		m_graphics_pipelines[result.key] = result.pipeline;
+		m_async_compiling.erase(result.key);
+		if (store) {
+			StorePipeline(result.key);
+		}
+	}
+	if (store && !done.empty()) {
+		CheckpointDriverCache();
+	}
+}
+
+void PipelineCache::WaitAsyncPipeline(const GraphicsPipelineKey& key) {
+	{
+		std::unique_lock lock(m_async_mutex);
+		m_async_done_cv.wait(lock, [&] {
+			return std::ranges::any_of(m_async_done,
+			                           [&](const AsyncResult& result) { return result.key == key; });
+		});
+	}
+	DrainAsyncPipelines();
+}
+
+void PipelineCache::StopAsyncCompiler() {
+	if (!m_async_thread.joinable()) {
+		return;
+	}
+	m_async_thread.request_stop();
+	m_async_jobs_cv.notify_all();
+	m_async_thread.join();
+	// Pipelines still queued were never created; their entries keep null handles.
+	DrainAsyncPipelines(false);
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {

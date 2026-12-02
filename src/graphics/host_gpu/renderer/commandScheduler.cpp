@@ -2,9 +2,12 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <optional>
 
 namespace Libs::Graphics {
@@ -146,6 +149,35 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 	BeginNext();
 }
 
+void CommandScheduler::FlushCoalesced() {
+	// Each submit ends the command buffer, calls vkQueueSubmit and begins a new buffer, whose
+	// first draw re-binds all dynamic state. EA SPORTS UFC 5 ends about 170 guest command lists a
+	// frame. Guest labels are written as packets are translated, so nothing waits on these
+	// submits except priority operations (interrupts, flips), which force one here.
+	static const bool enabled = [] {
+		const char* value   = std::getenv("KYTY_SUBMIT_COALESCE");
+		const bool  enabled = value != nullptr && value[0] == '1';
+		if (enabled) {
+			Log::WriteToConsoleAndLog(
+			    "GPU: coalescing command list submits (KYTY_SUBMIT_COALESCE)\n");
+		}
+		return enabled;
+	}();
+	constexpr auto MaxDeferral = std::chrono::milliseconds {2};
+	if (!enabled || HasPriorityOperationsAt(CurrentTick()) ||
+	    std::chrono::steady_clock::now() - m_last_submit >= MaxDeferral) {
+		Flush();
+		return;
+	}
+	m_submit_deferred = true;
+}
+
+void CommandScheduler::FlushDeferred() {
+	if (m_submit_deferred) {
+		Flush();
+	}
+}
+
 void CommandScheduler::Finish() {
 	CheckActive();
 	if (!m_command.IsInvalid()) {
@@ -220,6 +252,12 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 bool CommandScheduler::HasPendingPriorityOperations() {
 	std::lock_guard lock(m_operation_mutex);
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
+}
+
+bool CommandScheduler::HasPriorityOperationsAt(uint64_t tick) {
+	// Operations queue in tick order, so the newest is at the back.
+	std::lock_guard lock(m_operation_mutex);
+	return !m_priority_operations.empty() && m_priority_operations.back().tick >= tick;
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
@@ -334,6 +372,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	m_last_submit     = std::chrono::steady_clock::now();
+	m_submit_deferred = false;
 
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
