@@ -1,0 +1,114 @@
+name: KytyPS5-UFC5 issue
+description: Report a problem with this modded build (crash, graphics glitch, performance or launcher issue).
+title: "[Issue]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is a modded build of [KytyPS5](https://github.com/KytyPS5/KytyPS5), tuned for
+        EA SPORTS UFC 5. Report problems with this build here, not on the official KytyPS5
+        repository.
+
+        Before submitting:
+        - Search existing issues first.
+        - Use the latest release of this build.
+        - If the same problem also happens with the official KytyPS5 build, it is not caused by
+          this build's changes. Say so below.
+
+  - type: input
+    id: build-version
+    attributes:
+      label: Build version
+      description: The release you use, or the version shown in the emulator's window title.
+      placeholder: "Example: v1.0 (KytyPS5-2026-11-26-61db2f8-16-g7005e8ee)"
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game, ID and version
+      description: Full title, title ID and game version.
+      placeholder: "Example: EA SPORTS UFC 5, PPSA03541, 01.031.000"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: problem-type
+    attributes:
+      label: Problem type
+      options:
+        - Crash or freeze
+        - Graphics glitch
+        - Performance
+        - Audio or input
+        - Launcher
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the problem and when it happens. Screenshots help with graphics glitches.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open kyty_optimized.exe.
+        2. Start the game.
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: switches
+    attributes:
+      label: Changed switches and launcher settings
+      description: >
+        Any KYTY_* environment variable you set (for example KYTY_SHADOW_INTERVAL=0) and any
+        launcher setting you changed from the recommended ones. Write "None" if you changed nothing.
+      placeholder: "Example: KYTY_SHADOW_INTERVAL=0, Vblank frequency 60, Cache shaders on"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: official-build
+    attributes:
+      label: Does it also happen with the official KytyPS5 build?
+      options:
+        - Not tested
+        - "Yes"
+        - "No"
+    validations:
+      required: true
+
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Windows version, CPU, GPU and driver version, RAM.
+      placeholder: "Example: Windows 11 24H2, Ryzen 5 5600GT, RTX 3050 6 GB (driver 610.88), 16 GB"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >
+        Attach the complete log file if you have one (in the launcher's Debug tab, set Printf
+        output to File), not edited snippets.
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I use my own legally obtained game dump, and I will not share game files here.
+          required: true
