@@ -10,7 +10,7 @@
 KytyPS5-UFC5 starts from upstream KytyPS5 commit `61db2f88` (2026-11-26) and adds performance
 changes for mid-range PCs, a launcher with those changes built in, and diagnostic tools.
 Everything else is KytyPS5's code. Two of the changes are ported from other community work (see
-Credits).
+Credits). The original KytyPS5 README is kept in [README-KytyPS5.md](README-KytyPS5.md).
 
 > No game files are included. You need your own legally obtained PS5 games and system files.
 
@@ -18,7 +18,7 @@ Credits).
 
 1. Install the [Microsoft Visual C++ Redistributable 2015-2022 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
    if you do not have a recent version.
-2. Download `KytyPS5-UFC5-7005e8ee-win64.zip` from this release.
+2. Download `KytyPS5-UFC5-7005e8ee-win64.zip` from the [Releases page](https://github.com/Gabo-111/Kyty-UFC5-Optimized/releases).
 3. Extract it to a folder of your choice. There is no installer.
 4. Run **`kyty_optimized.exe`**.
 5. On first launch, open **Global settings** and add the folder that holds your game under
@@ -72,8 +72,8 @@ kept. Launcher settings are stored in `C:\ProgramData\Kyty\Kyty.ini`.
 - The performance overlay (F2) shows the waits that stall the GPU command thread, split into
   readbacks, occlusion queries and other.
 - `KYTY_DRAW_STATS=1` writes per-frame draw counts by render target to `draw_stats.txt`.
-- The source release includes a sampling profiler for `kyty_emulator.exe` and a Vulkan
-  frame-time logger.
+- [`ufc5-tools/`](ufc5-tools) holds a sampling profiler for `kyty_emulator.exe` and a Vulkan
+  frame-time logger, used to measure this build.
 
 ### Build
 
@@ -126,11 +126,21 @@ kyty_optimized.exe
   launch of each game is slower. Keep *Cache shaders* on.
 - **Windows only:** only Windows has been built and tested.
 
+## Repository layout
+
+| Ref | Contents |
+|---|---|
+| Tag [`ufc5`](https://github.com/Gabo-111/Kyty-UFC5-Optimized/tree/ufc5) and branch [`ufc5-integration`](https://github.com/Gabo-111/Kyty-UFC5-Optimized/tree/ufc5-integration) | Exactly the code the v1.0 release was built from: upstream `61db2f88` plus 16 commits |
+| Branch `main` | The same changes merged with four newer upstream commits, plus this README, [RESULTS.md](RESULTS.md) (full work log and measurements) and [`ufc5-tools/`](ufc5-tools). This combination has not been built or tested. |
+
 ## Building
 
-The source is attached to this release (`KytyPS5-UFC5-7005e8ee-source.zip` or `.tar.gz`) and
-published in this repository. If you clone, clone recursively, because the third-party libraries
-are Git submodules.
+Build from the `ufc5` tag to get the released code. Clone recursively, because the third-party
+libraries are Git submodules:
+
+```
+git clone --recursive --branch ufc5 https://github.com/Gabo-111/Kyty-UFC5-Optimized.git
+```
 
 Toolchain:
 
@@ -140,11 +150,10 @@ Toolchain:
 - Qt 6.10.3 (`msvc2022_64`)
 - glslang
 
-The source zip includes `build-lto.cmd`, which runs the commands used for this release. By hand,
-from an x64 developer prompt:
+Then, from an x64 developer prompt in the cloned folder, the commands used for this release:
 
 ```
-cmake -S src -B _Build/lto -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B _Build/lto -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
   -DCMAKE_PREFIX_PATH=C:/Qt/6.10.3/msvc2022_64 ^
   "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON" ^
@@ -165,5 +174,5 @@ cmake --install _Build/lto --prefix _Build/lto/install
 ## License
 
 KytyPS5 is distributed under the GNU GPL v2 (see `LICENSE` and the `LICENSES` folder). This
-modded build keeps the same license. Its complete source code is attached to this release and
-published in this repository.
+modded build keeps the same license. Its complete source code is published in this repository
+(tag `ufc5`), and every change is a separate commit with its reasoning in the commit message.
